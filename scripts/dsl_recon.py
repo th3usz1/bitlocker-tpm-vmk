@@ -45,13 +45,24 @@ active = {c: v for c, v in stats.items() if 0.0001 < v[0] < 0.9999}
 if active:
     sck = max(active, key=lambda c: active[c][1])
     rest = [c for c in active if c != sck]
-    miso = max((c for c in rest if stats[c][0] > 0.5), key=lambda c: stats[c][1], default=None)
-    mosi = min((c for c in rest if stats[c][0] < 0.5), key=lambda c: stats[c][0], default=None)
-    csf = min((c for c in rest if c not in (miso, mosi)), key=lambda c: stats[c][1], default=None)
+    # two highest-transition lines = data pair (MISO/MOSI); MOSI idles lower than
+    # MISO (holds even with no MISO pull-up); the rest are CS#.
+    data = sorted(rest, key=lambda c: -stats[c][1])[:2]
+    cs = [c for c in rest if c not in data]
+    miso = mosi = None
+    if len(data) == 2:
+        mosi = min(data, key=lambda c: stats[c][0])
+        miso = max(data, key=lambda c: stats[c][0])
+    elif len(data) == 1:
+        d = data[0]
+        miso, mosi = (d, None) if stats[d][0] > 0.5 else (None, d)
+    csf = min(cs, key=lambda c: stats[c][1]) if cs else None
+    hi = "idle high" if (miso is not None and stats[miso][0] > 0.5) else "idle low (no pull-up)"
     print("\nproposed map:")
     print(f"  SCK      = ch{sck}   (most transitions = the clock)")
-    print(f"  MISO     = ch{miso}  (idle high; TPM->CPU, VMK travels here)")
-    print(f"  MOSI     = ch{mosi}  (idle low; CPU->TPM commands/addresses)")
-    print(f"  FLASH_CS = ch{csf}   (idle high, few asserts; used to exclude flash)")
+    print(f"  MISO     = ch{miso}  ({hi}; TPM->CPU, VMK travels here)")
+    print(f"  MOSI     = ch{mosi}  (idles lower; CPU->TPM commands/addresses)")
+    print(f"  FLASH_CS = ch{csf}   (few asserts; used to exclude flash)")
     print(f"\n  dsl_decode.py '{PATH}' --sck {sck} --miso {miso} --mosi {mosi} --flash-cs {csf}")
-    print("  (or just run dsl_decode.py with no channel flags: it autodetects the same way)")
+    print("  (or run dsl_decode.py with no channel flags: it autodetects the same way,")
+    print("   auto-swaps MISO/MOSI if needed, and prints whether this chip is the TPM.)")

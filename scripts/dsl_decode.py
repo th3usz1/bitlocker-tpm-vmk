@@ -53,6 +53,35 @@ TR_INTRA = np.array([bin((b ^ (b >> 1)) & 0x7F).count("1") for b in range(256)],
 def bits(ch, order):
     return np.unpackbits(raw(ch), bitorder=order)
 
+def _shift(idx, order):
+    return (idx & 7) if order == "little" else (7 - (idx & 7))
+
+def gather_bits(r, idx, order):
+    """Read sample bits at global indices directly from the packed bytes, with no
+    full unpack — memory stays ~O(packed size) regardless of capture length."""
+    return ((r[idx >> 3] >> _shift(idx, order)) & 1).astype(np.uint8)
+
+def edges_from_packed(r, order, kind="rising", chunk_bytes=1 << 25):
+    """SCK edge indices, unpacking only small chunks of packed bytes at a time so
+    boolean temporaries stay small (handles multi-gigasample captures)."""
+    want = 1 if kind == "rising" else 0
+    parts, prev = [], None
+    for b0 in range(0, r.size, chunk_bytes):
+        seg = np.unpackbits(r[b0:b0 + chunk_bytes], bitorder=order)
+        g = b0 * 8
+        if kind == "rising":
+            e = np.flatnonzero((seg[1:] == 1) & (seg[:-1] == 0)) + (g + 1)
+        else:
+            e = np.flatnonzero((seg[1:] == 0) & (seg[:-1] == 1)) + (g + 1)
+        parts.append(e)
+        if prev is not None and prev != want and int(seg[0]) == want:
+            parts.append(np.array([g], dtype=e.dtype))
+        prev = int(seg[-1])
+    if not parts:
+        return np.empty(0, np.int64)
+    out = np.concatenate(parts); out.sort()
+    return out
+
 # ---- auto-detect channel roles if not given ----
 def autodetect():
     stats = {}
@@ -65,9 +94,20 @@ def autodetect():
     active = {c: v for c, v in stats.items() if 0.0001 < v[0] < 0.9999}
     sck = max(active, key=lambda c: active[c][1])          # most transitions
     rest = [c for c in active if c != sck]
-    miso = max((c for c in rest if stats[c][0] > 0.5), key=lambda c: stats[c][1], default=None)
-    mosi = min((c for c in rest if stats[c][0] < 0.5), key=lambda c: stats[c][0], default=None)
-    csf = min((c for c in rest if c not in (miso, mosi)), key=lambda c: stats[c][1], default=None)
+    # the two highest-transition lines are the data pair (MISO/MOSI); the rest
+    # are CS#(s). MOSI idles lower than MISO (works even if MISO doesn't idle
+    # high, e.g. no pull-up). Which data line truly carries the address is only
+    # certain after decode (look for 0xD4xxxx); override with --miso/--mosi.
+    data = sorted(rest, key=lambda c: -stats[c][1])[:2]
+    cs = [c for c in rest if c not in data]
+    miso = mosi = None
+    if len(data) == 2:
+        mosi = min(data, key=lambda c: stats[c][0])
+        miso = max(data, key=lambda c: stats[c][0])
+    elif len(data) == 1:
+        d = data[0]
+        miso, mosi = (d, None) if stats[d][0] > 0.5 else (None, d)
+    csf = min(cs, key=lambda c: stats[c][1]) if cs else None
     print("autodetect:", {c: (round(m, 3), t) for c, (m, t) in stats.items()})
     return sck, miso, mosi, csf
 
@@ -83,22 +123,19 @@ print(f"channels -> SCK={sck_ch} MISO={miso_ch} MOSI={mosi_ch} FLASH_CS={csf_ch}
 # ---- bit order ----
 order = A.bitorder
 if order == "auto":
-    s = bits(sck_ch, "little")
-    re = np.flatnonzero((s[1:] == 1) & (s[:-1] == 0)) + 1
+    r = raw(sck_ch)
+    re = edges_from_packed(r, "little", "rising")
     d = np.diff(re)
     reg_l = np.count_nonzero(d < 40) / max(1, d.size)
-    del s
+    del r
     order = "little" if reg_l > 0.5 else "big"
     print(f"bitorder auto -> {order}")
 
-# ---- SCK edges ----
-s = bits(sck_ch, order)
-if A.edge == "rising":
-    edge_idx = np.flatnonzero((s[1:] == 1) & (s[:-1] == 0)) + 1
-else:
-    edge_idx = np.flatnonzero((s[1:] == 0) & (s[:-1] == 1)) + 1
-NS = s.size
-del s
+# ---- SCK edges (from packed bytes: bounded memory on huge captures) ----
+r_sck = raw(sck_ch)
+NS = r_sck.size * 8
+edge_idx = edges_from_packed(r_sck, order, A.edge)
+del r_sck
 print(f"SCK {A.edge} edges: {edge_idx.size}")
 
 # bit period from the typical in-transaction edge spacing (diagnostic only)
@@ -113,23 +150,26 @@ span = 1 if A.sample == "edge" else max(1, bitper // 2)
 nbr = list(range(-1, span + 1))
 
 def sample(ch):
-    b = bits(ch, order)
-    val = b[edge_idx].astype(np.uint8)
+    r = raw(ch)
+    val = gather_bits(r, edge_idx, order)
     agree = np.ones(edge_idx.size, np.float64)
     if A.sample != "edge":
         acc = np.zeros(edge_idx.size, np.float64)
         for o in nbr:
-            acc += b[np.clip(edge_idx + o, 0, NS - 1)]
+            acc += gather_bits(r, np.clip(edge_idx + o, 0, NS - 1), order)
         frac = acc / len(nbr)                 # fraction of neighbourhood that is 1
         agree = np.where(val == 1, frac, 1 - frac)  # agreement with the edge value
-    del b
+    del r
     return val, agree
 
-miso_b, miso_ag = sample(miso_ch)
-mosi_b, _ = sample(mosi_ch)
+# ---- sample both data lines (keep both agreements for an auto-swap retry) ----
+d1_b, d1_ag = sample(miso_ch)                       # autodetected MISO
+if mosi_ch is not None:
+    d2_b, d2_ag = sample(mosi_ch)                   # autodetected MOSI
+else:
+    d2_b, d2_ag = np.zeros(edge_idx.size, np.uint8), None
 csf_m = sample(csf_ch)[0] if csf_ch is not None else np.ones(edge_idx.size, np.uint8)
 tcs_m = sample(A.tpm_cs)[0] if A.tpm_cs is not None else None
-miso_conf = miso_ag.astype(np.float32)
 
 # ---- segment into transactions ----
 GAP = A.gap if A.gap else max(32, bitper * 4)
@@ -144,39 +184,70 @@ def to_bytes(bitarr):
         return np.empty(0, np.uint8), 0
     return (bitarr[:n].reshape(-1, 8) * W).sum(1).astype(np.uint8), n
 
-stream = bytearray()
-conf_bits = []   # per-bit MISO confidence for each stream data bit
-addr_hist, n_flash, n_tpm, n_fifo = {}, 0, 0, 0
-fifo_lens = {}
+TIS_LO, TIS_HI = 0xD40000, 0xD4FFFF   # TPM TIS/PTP register window (how we know
+#                                       a chip is the TPM and not another SPI device)
 
-for st, en in zip(starts.tolist(), ends.tolist()):
-    if en - st < 32:
-        continue
-    if tcs_m is not None:
-        if np.any(tcs_m[st:en] == 1):      # TPM CS# de-asserted -> not a TPM xfer
+def decode_stream(miso_b, miso_conf, mosi_b):
+    """Rebuild the TPM response stream for one MISO/MOSI assignment."""
+    stream, conf_bits = bytearray(), []
+    addr_hist, fifo_lens = {}, {}
+    n_flash = n_tpm = n_fifo = n_tis = 0
+    for st, en in zip(starts.tolist(), ends.tolist()):
+        if en - st < 32:
+            continue
+        if tcs_m is not None:
+            if np.any(tcs_m[st:en] == 1):      # TPM CS# de-asserted -> not a TPM xfer
+                n_flash += 1; continue
+        elif csf_ch is not None and np.any(csf_m[st:en] == 0):  # flash CS# asserted
             n_flash += 1; continue
-    elif csf_ch is not None and np.any(csf_m[st:en] == 0):  # flash CS# asserted
-        n_flash += 1; continue
-    mo, n = to_bytes(mosi_b[st:en])
-    mi, _ = to_bytes(miso_b[st:en])
-    if mo.size < 4:
-        continue
-    n_tpm += 1
-    rw = "R" if (mo[0] & 0x80) else "W"
-    size = (int(mo[0]) & 0x3F) + 1
-    addr = (int(mo[1]) << 16) | (int(mo[2]) << 8) | int(mo[3])
-    addr_hist[(rw, addr)] = addr_hist.get((rw, addr), 0) + 1
-    if rw == "R" and addr == A.fifo_addr and mi.size >= 4 + size:
-        n_fifo += 1
-        data = mi[-size:]
-        stream += bytes(data)
-        fifo_lens[size] = fifo_lens.get(size, 0) + 1
-        conf_bits.extend(miso_conf[st + n - size * 8: st + n].tolist())
+        mo, n = to_bytes(mosi_b[st:en])
+        mi, _ = to_bytes(miso_b[st:en])
+        if mo.size < 4:
+            continue
+        n_tpm += 1
+        rw = "R" if (mo[0] & 0x80) else "W"
+        size = (int(mo[0]) & 0x3F) + 1
+        addr = (int(mo[1]) << 16) | (int(mo[2]) << 8) | int(mo[3])
+        addr_hist[(rw, addr)] = addr_hist.get((rw, addr), 0) + 1
+        if TIS_LO <= addr <= TIS_HI:
+            n_tis += 1
+        if rw == "R" and addr == A.fifo_addr and mi.size >= 4 + size:
+            n_fifo += 1
+            stream += bytes(mi[-size:])
+            fifo_lens[size] = fifo_lens.get(size, 0) + 1
+            conf_bits.extend(miso_conf[st + n - size * 8: st + n].tolist())
+    return dict(stream=stream, conf_bits=conf_bits, addr_hist=addr_hist,
+                fifo_lens=fifo_lens, n_flash=n_flash, n_tpm=n_tpm,
+                n_fifo=n_fifo, n_tis=n_tis)
 
-print(f"flash skipped={n_flash}  TPM xfers={n_tpm}  FIFO reads={n_fifo}  stream={len(stream)} bytes")
-print(f"payload-len hist: {sorted(fifo_lens.items())}")
+forced = A.miso is not None and A.mosi is not None
+res = decode_stream(d1_b, d1_ag.astype(np.float32), d2_b)
+# Auto-swap MISO<->MOSI if this looks nothing like a TPM bus and we guessed the map
+# (when both data lines idle low, idle level alone can't tell MISO from MOSI).
+if res["n_tis"] == 0 and res["n_fifo"] == 0 and not forced and d2_ag is not None:
+    alt = decode_stream(d2_b, d2_ag.astype(np.float32), d1_b)
+    if alt["n_tis"] > 0 or alt["n_fifo"] > 0:
+        print(f"auto-swap MISO<->MOSI: TIS reads {res['n_tis']}->{alt['n_tis']} "
+              f"(now MISO={mosi_ch} MOSI={miso_ch})")
+        res = alt
+
+stream, conf_bits, addr_hist = res["stream"], res["conf_bits"], res["addr_hist"]
+print(f"flash skipped={res['n_flash']}  TPM xfers={res['n_tpm']}  "
+      f"FIFO reads={res['n_fifo']}  stream={len(stream)} bytes")
+print(f"payload-len hist: {sorted(res['fifo_lens'].items())}")
 top = sorted(addr_hist.items(), key=lambda kv: -kv[1])[:10]
 print("top addrs:", [(rw, hex(a), c) for (rw, a), c in top])
+
+# ---- TPM-bus verdict (two-chip identification helper) ----
+if res["n_fifo"] > 0 and res["n_tis"] > 0:
+    print(f"VERDICT: TPM bus CONFIRMED (TIS reads={res['n_tis']}, FIFO reads="
+          f"{res['n_fifo']}) -> run tpm_vmk.py on {A.out}.bin")
+elif res["n_tis"] > 0:
+    print(f"VERDICT: looks like a TPM bus (TIS reads={res['n_tis']}) but 0 FIFO "
+          f"reads -> check --fifo-addr / CS# mapping")
+else:
+    print("VERDICT: NOT a TPM bus (no 0xD4xxxx TIS registers seen) -> this chip is "
+          "a different SPI device (e.g. BIOS/EC flash); no BitLocker VMK here")
 
 open(A.out + ".bin", "wb").write(stream)
 np.save(A.out + ".conf.npy", np.array(conf_bits, np.float32))  # len = 8*len(stream)

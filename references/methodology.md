@@ -20,14 +20,34 @@ muestreo (`samplerate`); el índice de muestra es común a todos.
 
 Por nivel de reposo (media de bits) y densidad de transiciones:
 - **SCK** (reloj): la mayor densidad de transiciones.
-- **MISO** (TPM→CPU, aquí viaja la VMK): reposo **alto**.
-- **MOSI** (CPU→TPM, comandos/direcciones): reposo **bajo**.
-- **CS# del flash**: reposo alto, pocas aserciones (bajadas). Sirve para **excluir** el
-  tráfico del flash SPI que comparte el bus.
-- **CS# del TPM**: si se capturó, delimita exactamente las transacciones del TPM.
+- **MISO / MOSI**: las **dos** líneas con más transiciones tras SCK (datos). MISO lleva la
+  VMK (TPM→CPU); MOSI lleva comandos/direcciones (CPU→TPM).
+- **CS#** (flash y/o TPM): pocas transiciones. El del flash sirve para **excluir** el
+  tráfico del flash SPI que comparte el bus; el del TPM, si se capturó, delimita exacto.
+
+**MISO no siempre reposa alto.** Lo habitual es MISO reposo **alto** (pull-up) y MOSI
+**bajo**, pero hay placas sin pull-up donde **ambas** líneas de datos reposan bajo. No
+distingas MISO/MOSI solo por "reposo alto": usa que **MOSI reposa más bajo que MISO** entre
+las dos líneas de datos (heurística que cubre ambos casos). El autodetect del decodificador
+lo hace así; si aun así falla, **auto-intercambia MISO↔MOSI** y se queda con el mapeo que
+produzca registros TIS. Fuerza con `--miso/--mosi` si quieres fijarlo.
 
 Orden de bits: el correcto produce un **reloj regular** (espaciados de flanco homogéneos).
 `little` es lo normal en DSView.
+
+### Identificación del chip correcto (dos chips sondados)
+En un assessment real se suele pinchar **más de un chip SPI** de la placa para dar con el
+TPM. El decodificador emite un **VEREDICTO** por captura según la presencia de registros TIS
+(`0xD4xxxx`) y lecturas de `DATA_FIFO`:
+- **TPM bus CONFIRMED** — hay registros TIS y FIFO: aquí puede estar la VMK → `tpm_vmk.py`.
+- **NOT a TPM bus** — no hay `0xD4xxxx`: es **otro dispositivo SPI** (típicamente la flash
+  BIOS/EC). No hay VMK por mucho que se decodifique; se descarta.
+
+Así, con varias capturas del mismo proyecto, la **correcta es la que da el veredicto
+CONFIRMED**. Una flash decodifica como lecturas `0x03`+dirección de 24 bits (direcciones
+tipo `0x24xxxx`, nunca `0xD4xxxx`): señal inequívoca de que **no** es el TPM. Si dos capturas
+dan CONFIRMED con **VMK distinta**, son **volúmenes/equipos distintos** (cada VMK es correcta
+para el suyo) o estados distintos; solo el oráculo AES-CCM (§7) desempata.
 
 ## 3. SPI y muestreo
 
@@ -40,6 +60,12 @@ integración/vecindario por bit (promedio alrededor del flanco) y una **confianz
 El flash y el TPM pueden correr a **distintas** frecuencias de SCK en la misma captura; no
 asumas un periodo de bit global para el muestreo — agrupa 8 flancos = 1 byte (robusto a la
 frecuencia) y usa un offset de muestreo **local**.
+
+**Capturas grandes (memoria).** A 250 MHz una captura de decenas de segundos son **miles de
+millones de muestras** (p. ej. 15.4 G ≈ 15 GB/canal si se desempaqueta entero). El
+decodificador **no** desempaqueta el canal completo: detecta flancos de SCK por bloques y
+lee los bits en los índices de flanco **directamente de los bytes empaquetados** (gather),
+manteniendo la memoria en ~O(tamaño empaquetado) sea cual sea la duración.
 
 ## 4. Framing TIS/PTP sobre SPI
 
@@ -76,8 +102,14 @@ Dentro de la respuesta desellada, la VMK va como **key datum**:
 2C 00 00 00 | 01 00 00 00 | 03 20 00 00 | <32 bytes AES-256>
  size=0x002C   value-type    cipher 0x2003(VMK)   clave
 ```
-Buscar la firma de 12 bytes `2C000000 01000000 03200000`; los 32 bytes siguientes son la
-VMK. Debe haber **exactamente una** coincidencia en todo el arranque.
+Buscar la cabecera y tomar los 32 bytes siguientes como VMK. Debe haber **exactamente una**
+coincidencia en todo el arranque.
+
+**El campo `type` varía entre equipos.** Son invariantes `size=0x002C`,
+`value-type=0x0001` (KEY) y `cipher=0x2003` (VMK); el `type` (3er/4º byte) y los reservados
+cambian (se han visto `2C000000…` y `2C000500…`). No busques los 12 bytes exactos: casa solo
+los invariantes con la regex `2c00[0-9a-f]{4}0100[0-9a-f]{4}0320[0-9a-f]{4}([0-9a-f]{64})`
+(lo que hace `tpm_vmk.py`). Buscar la firma exacta falla en equipos con `type≠0`.
 
 ## 7. Metadatos FVE y oráculo AES-CCM (validación)
 

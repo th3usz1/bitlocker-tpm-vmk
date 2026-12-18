@@ -51,9 +51,10 @@ PY=~/.venvs/btlk/bin/python        # usa $PY en lugar de python3 abajo
 # dislocker: apt-get install dislocker   (para el paso de montaje)
 ```
 
-Memoria: el decodificador carga un canal completo desempaquetado en RAM (~1 byte/muestra).
-Para capturas de ~5 G muestras conviene tener ~6–8 GB libres. Ejecuta los scripts con
-`-I` cuando lean archivos de datos no confiables (`$PY -I scripts/...`).
+Memoria: el decodificador lee los bits en los flancos **directamente de los bytes
+empaquetados** (no desempaqueta el canal entero), así que maneja capturas de miles de
+millones de muestras con memoria ~proporcional al tamaño empaquetado (≈ muestras/8).
+Ejecuta los scripts con `-I` cuando lean archivos de datos no confiables (`$PY -I scripts/...`).
 
 ## Flujo de trabajo
 
@@ -71,8 +72,10 @@ $PY scripts/dsl_recon.py captura.dsl
 ```
 Imprime metadatos y, por canal, nivel de reposo y densidad de transiciones, y **propone**
 el mapeo SCK/MISO/MOSI/CS#. Confírmalo antes de seguir. Señales típicas: SCK = más
-transiciones; MISO = reposo alto; MOSI = reposo bajo; CS# flash = reposo alto con pocas
-aserciones.
+transiciones; las **dos** líneas de datos (MISO/MOSI) = siguientes en transiciones, con
+**MOSI reposando más bajo que MISO** (MISO suele —no siempre— reposar alto); CS# = pocas
+aserciones. Si en la placa no hay pull-up, ambas líneas de datos reposan bajo: el autodetect
+igualmente las distingue por reposo relativo y, si hiciera falta, auto-intercambia MISO/MOSI.
 
 ### 2. Decodificar SPI y reconstruir el stream del TPM
 ```bash
@@ -83,18 +86,24 @@ $PY -I scripts/dsl_decode.py captura.dsl -o tpm
 Segmenta las transacciones por los huecos del reloj, excluye el tráfico del flash (CS#
 flash bajo), decodifica el framing TIS/PTP y concatena las lecturas de `DATA_FIFO`
 (`0xD40024`) → `tpm.bin` (stream de respuestas del TPM) y `tpm.conf.npy` (confianza por
-bit). **Comprueba la salida:** las direcciones top deben incluir `0xd40018` (STS),
-`0xd40024` (FIFO) y `0xd40000` (ACCESS); si en su lugar ves direcciones raras, el mapeo o
-el orden de bits está mal (ver *Resolución de problemas*).
+bit). Emite un **VEREDICTO**:
+- **TPM bus CONFIRMED** (hay registros TIS `0xD4xxxx` + lecturas de FIFO) → sigue al paso 3.
+- **NOT a TPM bus** (no hay `0xD4xxxx`) → pinchaste **otro chip SPI** (flash BIOS/EC), no el
+  TPM; no hay VMK aquí. En un proyecto con **varios chips sondados**, la captura correcta es
+  la que da *CONFIRMED* (ver *identificación del chip correcto* en `methodology.md`).
+
+Si el mapeo MISO/MOSI estaba invertido, el decodificador lo **auto-intercambia** y lo avisa.
+Las direcciones top de un bus TPM incluyen `0xd40018` (STS), `0xd40024` (FIFO), `0xd40000`.
 
 ### 3. Localizar `TPM2_Unseal` y extraer la VMK
 ```bash
 $PY scripts/tpm_vmk.py tpm.bin --conf tpm.conf.npy --out vmk.bin
 ```
-Busca el framing TPM2 (tag `8001`/`8002`, rc=SUCCESS) y la firma del datum de clave de
-BitLocker `2C000000 01000000 03200000` + 32 bytes → `vmk.bin`. Imprime el histograma de
-**confianza de los 256 bits** de la VMK (robustez frente al submuestreo). La firma debe
-aparecer **una sola vez**.
+Busca el framing TPM2 (tag `8001`/`8002`, rc=SUCCESS) y el datum de clave de BitLocker
+(invariantes `size=0x2C`, value-type KEY `0x0001`, cipher VMK `0x2003`; el campo `type`
+varía entre equipos, p. ej. `2C0000…` o `2C0005…`, por eso se casa con regex, no bytes
+exactos) + 32 bytes → `vmk.bin`. Imprime el histograma de **confianza de los 256 bits** de
+la VMK (robustez frente al submuestreo). El datum debe aparecer **una sola vez**.
 
 ### 4. Validar la VMK (prueba, no conjetura)
 ```bash
@@ -119,9 +128,15 @@ fTPM, rotar protectores, controles anti-tamper). Trata VMK/FVEK como secretos.
 
 ## Resolución de problemas
 
-- **Direcciones no son `0xD4xxxx` / stream vacío:** mapeo de canales u orden de bits
-  erróneo. Corre `dsl_recon.py`, fija `--sck/--miso/--mosi/--flash-cs`, prueba
-  `--bitorder little|big`. El orden correcto da un reloj regular (espaciados homogéneos).
+- **VEREDICTO "NOT a TPM bus" / stream vacío:** o es **otro chip** (flash BIOS/EC — no hay
+  VMK; captura equivocada), o el mapeo/orden de bits es erróneo. El decodificador ya
+  auto-intercambia MISO/MOSI; si aun así no hay `0xD4xxxx`, corre `dsl_recon.py`, fija
+  `--sck/--miso/--mosi/--flash-cs` y prueba `--bitorder little|big`. El orden correcto da un
+  reloj regular (espaciados homogéneos). Una flash decodifica como `0x03`+dir de 24 bits
+  (direcciones `0x24xxxx`…), nunca `0xD4xxxx`.
+- **Dos chips sondados / varias capturas:** decodifica cada una; la del TPM es la que da
+  *CONFIRMED*. Si dos dan *CONFIRMED* con VMK distinta, son equipos/volúmenes distintos
+  (valida cada una con su imagen en el paso 4).
 - **Bits inestables / confianza baja:** captura submuestreada. Usa `--sample integrate`
   (por defecto) que promedia el vecindario de cada bit; si persiste, recaptura con más
   samplerate (≥ 8× el SCK). `--sample edge` toma solo la muestra en el flanco.
