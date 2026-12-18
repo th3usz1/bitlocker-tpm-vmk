@@ -47,3 +47,7 @@ evasión de defensas, comando y control, ni acciones de post-explotación.
 
 Esta técnica es conocida y está documentada públicamente; aquí se empaqueta de forma
 reproducible para evaluaciones **autorizadas** y recuperación forense de datos **propios**.
+
+Una lista curada de blogs, herramientas y papers (Pulse Security, ReversecLabs
+bitlocker-spi-toolkit, Lucas Teske, DFRWS/Intel DCI, tesis HSLU, CVE-2026-0714 sobre LUKS,
+etc.) está en [`REFERENCES.md`](REFERENCES.md).

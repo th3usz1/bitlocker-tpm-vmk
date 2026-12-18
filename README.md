@@ -32,7 +32,8 @@ Esta skill toma la captura cruda (`.dsl` de DSView/DSLogic) y:
 
 Mitigaciones que confirma un informe de esta skill: añadir **TPM+PIN**, preferir **fTPM**
 (dentro del SoC, sin bus externo), rotar los protectores de BitLocker y controles anti-tamper.
-Ver [`docs/CONTEXT.md`](docs/CONTEXT.md) para el trasfondo y referencias públicas.
+Ver [`docs/CONTEXT.md`](docs/CONTEXT.md) para el trasfondo y [`docs/REFERENCES.md`](docs/REFERENCES.md)
+para lecturas recomendadas (Pulse Security, ReversecLabs, DFRWS/Intel DCI, etc.).
 
 ---
 
@@ -136,6 +137,7 @@ bitlocker-tpm-vmk/
 │   └── chip_identification.md   # identificar el chip SPI/TPM desde fotos del PCB
 └── docs/
     ├── CONTEXT.md               # trasfondo de la técnica y referencias públicas
+    ├── REFERENCES.md            # lecturas recomendadas (blogs, herramientas, papers)
     └── PROMPTS.md               # prompts de ejemplo para usar la skill
 ```
 
