@@ -1,0 +1,30 @@
+# --- captured data & forensic artifacts (NEVER commit) ---
+*.dsl
+*.img
+*.raw
+*.dd
+*.E01
+
+# --- recovered key material & pipeline outputs (NEVER commit) ---
+*.bin
+*.conf.npy
+*.npy
+vmk*
+fvek*
+tpm_stream*
+tpm.*
+out_*
+
+# --- python / venv ---
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.python-version
+
+# --- editors / os ---
+.vscode/
+.idea/
+.DS_Store
+*.swp
